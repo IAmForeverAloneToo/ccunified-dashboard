@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "agent": {
     "version": "0.1.0",
     "os": "windows",
@@ -45,7 +45,7 @@
           "output_tokens": 5,
           "cache_creation_tokens": 0,
           "cache_read_tokens": 0,
-          "cost_usd": 0.0000035
+          "cost_usd": 3.5e-6
         }
       ]
     }

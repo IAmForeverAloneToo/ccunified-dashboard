@@ -124,7 +124,8 @@ numbers.
 
 The costs on the dashboard are **estimates at API prices**: as calculated by
 ccusage, or, if an admin chooses, from the public price lists or your own
-prices per model. With a subscription (Claude, ChatGPT, Copilot, …) you aren't billed
+prices per model, with what the makers charge on top (Fast mode, long prompts,
+1-hour cache writes). With a subscription (Claude, ChatGPT, Copilot, …) you aren't billed
 per token, so treat them as a measure of usage, not a bill.
 
 ## License

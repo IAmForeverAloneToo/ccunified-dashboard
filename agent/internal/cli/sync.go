@@ -92,7 +92,11 @@ func RunSync(ctx context.Context, full bool) (res *syncer.Result, err error) {
 		State:    state,
 		Usage:    runner,
 		Uploader: client.New(cfg.DashboardURL, cfg.Token),
-		Full:     full,
+		// The surcharges in each model's priced token counts come from the
+		// public price lists, the same copies the price reports use.
+		Mixer:      runner,
+		PriceLists: priceLists,
+		Full:       full,
 		OnTimezoneChange: func(tz string) error {
 			config.Log("dashboard time zone is now %s; uploading full history again", tz)
 			return cfg.Save()
@@ -206,6 +210,17 @@ func runSync(ctx context.Context, env *Env, args []string) error {
 	return nil
 }
 
+// priceLists loads the public price lists, downloading them at most once a
+// day and keeping a copy with this machine's settings.
+func priceLists(ctx context.Context) (*prices.Lists, error) {
+	dir, err := config.Dir()
+	if err != nil {
+		return nil, err
+	}
+	f := &prices.Fetcher{Dir: filepath.Join(dir, "prices")}
+	return f.Load(ctx)
+}
+
 // reportPrices sends the dashboard its models' prices from the public price
 // lists, for its "price lists" pricing, at most once a day. Problems are only
 // logged: they never fail a sync, and the next sync tries again.
@@ -214,12 +229,7 @@ func reportPrices(ctx context.Context, cfg *config.Config, state *config.State) 
 	if now.Sub(state.PricesReportedAt) < prices.MaxAge {
 		return
 	}
-	dir, err := config.Dir()
-	if err != nil {
-		return
-	}
-	f := &prices.Fetcher{Dir: filepath.Join(dir, "prices")}
-	n, err := prices.Report(ctx, client.New(cfg.DashboardURL, cfg.Token), f.Load)
+	n, err := prices.Report(ctx, client.New(cfg.DashboardURL, cfg.Token), priceLists)
 	switch {
 	case client.IsCode(err, http.StatusNotFound, "not_found"):
 		// A dashboard from before ccunified 0.5: ask again tomorrow.

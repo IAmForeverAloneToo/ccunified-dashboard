@@ -155,7 +155,7 @@ export async function pricesCard(isAdmin: boolean): Promise<HTMLElement> {
     h(
       "p",
       { class: "small muted" },
-      "Changes apply to all history. The dashboard keeps daily totals, so with the price lists or custom prices, long-context surcharges and the 1-hour cache-write rate aren't applied; ccusage applies them.",
+      "Changes apply to all history. With the price lists or custom prices, what the model's maker charges on top (Fast mode, long prompts, 1-hour cache writes, US-only inference) applies as multiples of these prices, for usage uploaded by ccunified 0.8 or later.",
     ),
     error,
     isAdmin

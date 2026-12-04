@@ -21,6 +21,16 @@ const Query = z.object({
   detail: z.literal("1").optional(),
 });
 
+/** The priced token counts, or the token counts for rows uploaded without them. */
+const PRICED_COLUMNS = [
+  "COALESCE(priced_input, input_tokens)",
+  "COALESCE(priced_output, output_tokens)",
+  "COALESCE(priced_cache_write, cache_creation_tokens)",
+  "COALESCE(priced_cache_read, cache_read_tokens)",
+];
+const PRICED = PRICED_COLUMNS.join(", ");
+const PRICED_SUMS = PRICED_COLUMNS.map((col) => `SUM(${col})`).join(", ");
+
 /** Each bucket's first day, in SQL: the day itself, its week's Monday, or the 1st of its month. */
 const BUCKET_START: Record<Bucket, string> = {
   day: "day",
@@ -28,8 +38,25 @@ const BUCKET_START: Record<Bucket, string> = {
   month: "date(day, 'start of month')",
 };
 
-/** [day, machine, tool, model, input, output, cache write, cache read, cost] */
-type UsageRow = [string, string, string, string, number, number, number, number, number];
+/**
+ * [day, machine, tool, model, input, output, cache write, cache read, cost,
+ * then the same four token counts priced: weighted by the vendors' surcharges]
+ */
+type UsageRow = [
+  string,
+  string,
+  string,
+  string,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];
 
 /** A row of `detail`: the same, with the day, machine, tool and model as positions in its lists. */
 type DetailRow = [number, number, number, number, number, number, number, number, number];
@@ -146,13 +173,13 @@ export async function summary(c: Context<AppEnv>): Promise<Response> {
   const rows = await c.env.DB.prepare(
     bucket === "day"
       ? `SELECT day, machine_id, source, model, input_tokens, output_tokens,
-                cache_creation_tokens, cache_read_tokens, cost_usd
+                cache_creation_tokens, cache_read_tokens, cost_usd, ${PRICED}
            FROM usage_daily
           WHERE day BETWEEN ?1 AND ?2 ${machineScopeSql("machine_id", "?3", scope.ids)}
           ORDER BY day`
       : `SELECT ${BUCKET_START[bucket]} AS start, machine_id, source, model,
                 SUM(input_tokens), SUM(output_tokens), SUM(cache_creation_tokens),
-                SUM(cache_read_tokens), SUM(cost_usd)
+                SUM(cache_read_tokens), SUM(cost_usd), ${PRICED_SUMS}
            FROM usage_daily
           WHERE day BETWEEN ?1 AND ?2 ${machineScopeSql("machine_id", "?3", scope.ids)}
           GROUP BY start, machine_id, source, model`,
@@ -161,12 +188,13 @@ export async function summary(c: Context<AppEnv>): Promise<Response> {
     .raw<UsageRow>();
 
   // Costs from the dashboard's prices, when an admin chose them; models
-  // without one keep ccusage's cost.
+  // without one keep ccusage's cost. The priced token counts carry the
+  // vendors' surcharges (Fast mode, long prompts, 1-hour cache writes).
   const prices = await effectivePrices(c.env.DB, settings.pricing);
   const sources: Record<string, string> = {};
   for (const r of rows) {
     const p = prices.get(r[3]);
-    if (p) r[8] = costAt(p, r[4], r[5], r[6], r[7]);
+    if (p) r[8] = costAt(p, r[9], r[10], r[11], r[12]);
     sources[r[3]] = p?.source ?? "ccusage";
   }
 

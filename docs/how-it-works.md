@@ -126,30 +126,43 @@ The background sync runs `ccunified sync --quiet` on schedule:
    Claude Code alone (`ccusage claude daily …`), says so in `ccunified
    status`, and tries every tool again on the next sync. All of these runs
    share one 5-minute limit; once it's reached, the sync stops.
-3. **Chooses what to send.** The first sync, the first after the dashboard's
+3. **Weighs the surcharges** (upload format 3). ccunified reads Claude
+   Code's and Codex's logs itself, from the same folders and counting
+   requests the same way as ccusage, for how each day's tokens of each model
+   were billed: in Fast mode, in prompts over the model's long-prompt size,
+   as 1-hour cache writes, or with US-only inference. With each model's
+   multiples from the public price lists (the copies kept for the price
+   reports, see step 9), it weighs ccusage's token counts by the average
+   surcharge, kind by kind, and sends these priced counts with them. Only
+   the dashboard's own prices use them (see [Prices](dashboard.md#prices)).
+   On a computer set up for every account, the logs are read by a
+   `ccunified internal-mix` process running as the account, like ccusage. If
+   they can't be read, the upload goes without priced counts and `ccunified
+   status` says so.
+4. **Chooses what to send.** The first sync, the first after the dashboard's
    time zone changes, and the first in a newer upload format (see below)
    send the whole history still on disk. Later syncs send the last 7 days,
    or every day since the last successful sync if that's longer ago (more
    than 100 days: the whole history again), so usage from while the machine
    was off or offline is filled in.
-4. **Uploads** to `POST /agent/ingest` in pieces of at most 100 days (and well
+5. **Uploads** to `POST /agent/ingest` in pieces of at most 100 days (and well
    under the 256 KiB limit), authenticated with the machine's upload key.
    Each upload lists the tools it covers, and each tool is covered only from
    its first day with usage in what was read: days whose logs the tool has
    since deleted are never cleared, so the dashboard keeps them. A day with
    more than 50 models keeps its 49 largest, and the rest are added up as
    one `other-models` entry (`ccunified status` notes it).
-5. **The Worker replaces** that machine's rows for the uploaded days, for the
+6. **The Worker replaces** that machine's rows for the uploaded days, for the
    tools the upload covers, in one transaction. Rows that didn't change
    aren't rewritten, so sending the same day again never counts it twice and
    costs almost no database writes.
-6. **The reply** carries the dashboard's time zone, the upload formats it
+7. **The reply** carries the dashboard's time zone, the upload formats it
    accepts and the newest released version (see
    [Checking for updates](#checking-for-updates)). If the machine used an
    outdated time zone,
    the Worker refuses the upload (`409 timezone_mismatch`); the machine
    switches to the new zone and uploads its whole history again.
-7. Failed uploads are retried up to 6 times, waiting 1, 2, 4, 8 and 16 seconds
+8. Failed uploads are retried up to 6 times, waiting 1, 2, 4, 8 and 16 seconds
    (or as long as the dashboard asks, up to a minute; if it asks for longer,
    the next scheduled sync tries again). The result goes to `state.json`,
    shown by `ccunified status`, and a line to `ccunified.log`, also when the
@@ -157,7 +170,7 @@ The background sync runs `ccunified sync --quiet` on schedule:
    unreachable while waiting for approval). Setting up the machine again
    starts `state.json` afresh, so the new machine uploads its whole history.
 
-8. **Prices**, at most once a day: after a successful sync, the machine asks
+9. **Prices**, at most once a day: after a successful sync, the machine asks
    the dashboard which models it has seen (`POST /agent/prices`), downloads
    the public price lists (models.dev and LiteLLM, kept for a day in its
    settings folder), and sends each model's price from its maker. The
@@ -176,6 +189,9 @@ a machine joins its history is kept for good.
 The upload format is defined once, in
 [`schema/ingest.schema.json`](../schema/ingest.schema.json):
 
+- **Format 3** (ccunified 0.8 and later) adds each model's priced token
+  counts (`priced`: input, output, cache writes and cache reads, weighted by
+  the maker's surcharges; left out when there were none).
 - **Format 2** (ccunified 0.2 and later) carries every tool ccusage reads.
   Each upload lists the tools it covers (`sources`: every tool the pinned
   ccusage looks for, whether or not it found any usage), and each day's
@@ -187,9 +203,10 @@ The upload format is defined once, in
 A machine asks `GET /healthz` which formats the dashboard accepts the first
 time it syncs, and every upload's reply says so again. A dashboard from
 ccunified 0.1 accepts format 1 only, so the machine uploads Claude Code's
-usage and `ccunified status` suggests `ccunified server update`. As soon as a
-reply says the dashboard accepts format 2, the machine uploads its whole
-history again, with every tool, in the same sync.
+usage and `ccunified status` suggests `ccunified server update`; a dashboard
+that accepts format 2 but not 3 gets no priced counts, and `ccunified status`
+suggests the same. As soon as a reply says the dashboard accepts a newer
+format, the machine uploads its whole history again in it, in the same sync.
 
 ### Checking for updates
 

@@ -160,6 +160,18 @@ ended (on Windows, after 30 minutes).
 logs took more than 5 minutes, usually on a slow disk with a very large
 history. The next sync tries again.
 
+**A *Note* says it "couldn't read the logs for Fast mode and other
+surcharges"**: ccunified reads Claude Code's and Codex's logs itself, besides
+ccusage, to find how requests were billed. The upload went without that, so
+with the dashboard's price lists or custom prices those days are priced by
+their token counts alone (see [Prices](dashboard.md#prices)); ccusage's own
+costs are unaffected. The reason follows the note; the next sync tries again.
+
+**`ccunified status` says the dashboard "can't take Fast mode and other
+surcharges yet"**: the dashboard is older than this machine's ccunified. Run
+`ccunified server update` on the computer you manage the dashboard from; the
+machines then upload their history again with the surcharges.
+
 **A *Note* says some days "had more than 50 models"**: the dashboard takes at
 most 50 models per day; the smallest were added up as `other-models` (shown
 as *Smallest models (added up)*), so no tokens or costs are lost.

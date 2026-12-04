@@ -13,10 +13,11 @@
 // the first day it has usage in what was read: an upload never clears days
 // for which the tool's logs no longer exist.
 //
-// Usage comes from every tool ccusage reads (upload format 2). A dashboard
-// from ccunified 0.1 accepts Claude Code alone (format 1); once it is updated
-// and says it accepts format 2, the whole history is uploaded again with
-// every tool.
+// Usage comes from every tool ccusage reads (upload format 2), with each
+// model's priced token counts (format 3, see price). A dashboard from an
+// older ccunified accepts less (format 1: Claude Code alone); once it is
+// updated and says it accepts a newer format, the whole history is uploaded
+// again in it.
 package syncer
 
 import (
@@ -35,6 +36,7 @@ import (
 	"github.com/IAmForeverAloneToo/ccunified-dashboard/agent/internal/client"
 	"github.com/IAmForeverAloneToo/ccunified-dashboard/agent/internal/config"
 	"github.com/IAmForeverAloneToo/ccunified-dashboard/agent/internal/payload"
+	"github.com/IAmForeverAloneToo/ccunified-dashboard/agent/internal/prices"
 	"github.com/IAmForeverAloneToo/ccunified-dashboard/agent/internal/version"
 )
 
@@ -69,6 +71,10 @@ type Syncer struct {
 	State    *config.State
 	Usage    Usage
 	Uploader Uploader
+	// Mixer and PriceLists find each model's priced token counts (format 3);
+	// without a Mixer there are none.
+	Mixer      Mixer
+	PriceLists func(ctx context.Context) (*prices.Lists, error)
 	// Now and Sleep are replaceable in tests.
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -234,6 +240,12 @@ func (s *Syncer) run(ctx context.Context, retried retries) (*Result, error) {
 	}
 
 	res := &Result{Full: full, From: from, To: to, Format: format, Warning: report.Warning}
+	if format >= payload.SchemaV3 {
+		if err := s.price(ctx, report, opts); err != nil {
+			res.Warning = joinWarnings(res.Warning, fmt.Sprintf(
+				"couldn't read the logs for Fast mode and other surcharges, so costs from the dashboard's own prices leave them out (%v)", err))
+		}
+	}
 	if n := foldModels(report.Days); n > 0 {
 		res.Warning = joinWarnings(res.Warning, fmt.Sprintf(
 			"%d day(s) had more than %d models; the smallest were added up as %q", n, payload.MaxModelsPerDay, OtherModels))
@@ -334,14 +346,18 @@ func (s *Syncer) build(report *ccusage.Report, from, to string, format int, sour
 		}
 		day := payload.Day{Date: d.Date, Source: d.Source, Models: []payload.Model{}}
 		for _, m := range d.Models {
-			day.Models = append(day.Models, payload.Model{
+			model := payload.Model{
 				Model:               m.Model,
 				InputTokens:         m.InputTokens,
 				OutputTokens:        m.OutputTokens,
 				CacheCreationTokens: m.CacheCreationTokens,
 				CacheReadTokens:     m.CacheReadTokens,
 				CostUSD:             m.CostUSD,
-			})
+			}
+			if format >= payload.SchemaV3 {
+				model.Priced = m.Priced
+			}
+			day.Models = append(day.Models, model)
 		}
 		p.Days = append(p.Days, day)
 	}
@@ -523,6 +539,8 @@ func foldModels(days []ccusage.Day) int {
 		})
 		other := ccusage.ModelUsage{Model: OtherModels}
 		var kept []ccusage.ModelUsage
+		var priced payload.Priced
+		anyPriced := false
 		for j, m := range models {
 			if j < payload.MaxModelsPerDay-1 && m.Model != OtherModels {
 				kept = append(kept, m)
@@ -533,6 +551,19 @@ func foldModels(days []ccusage.Day) int {
 			other.CacheCreationTokens += m.CacheCreationTokens
 			other.CacheReadTokens += m.CacheReadTokens
 			other.CostUSD += m.CostUSD
+			// The priced counts add up too; a model without them counts its tokens.
+			p := payload.Priced{Input: float64(m.InputTokens), Output: float64(m.OutputTokens),
+				CacheWrite: float64(m.CacheCreationTokens), CacheRead: float64(m.CacheReadTokens)}
+			if m.Priced != nil {
+				p, anyPriced = *m.Priced, true
+			}
+			priced.Input += p.Input
+			priced.Output += p.Output
+			priced.CacheWrite += p.CacheWrite
+			priced.CacheRead += p.CacheRead
+		}
+		if anyPriced {
+			other.Priced = &priced
 		}
 		kept = append(kept, other)
 		slices.SortFunc(kept, func(a, b ccusage.ModelUsage) int { return strings.Compare(a.Model, b.Model) })

@@ -234,7 +234,7 @@ describe("tools other than Claude Code (format 2)", () => {
       ),
     );
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ changed_rows: 3, schema_versions: [1, 2] });
+    expect(await res.json()).toMatchObject({ changed_rows: 3, schema_versions: [1, 2, 3] });
     expect(await stored(m.id)).toEqual([
       "claude 2026-10-12 claude-opus-5-5",
       "codex 2026-10-12 gpt-5.5",
@@ -367,6 +367,89 @@ describe("tools other than Claude Code (format 2)", () => {
       v2(sources, days.slice(0, 1000), { from: "2026-07-01", to: "2026-09-29" }),
     );
     expect(ok.status).toBe(200);
+  });
+});
+
+describe("priced token counts (format 3)", () => {
+  const usage = (model: string, priced?: Record<string, number>) => ({
+    model,
+    input_tokens: 100,
+    output_tokens: 200,
+    cache_creation_tokens: 300,
+    cache_read_tokens: 400,
+    cost_usd: 1,
+    ...(priced ? { priced } : {}),
+  });
+  const upload3 = (token: string, models: unknown[], version = 3) =>
+    upload(
+      token,
+      payload({
+        schema_version: version,
+        sources: ["claude"],
+        range: { from: "2026-10-12", to: "2026-10-12" },
+        days: [{ date: "2026-10-12", source: "claude", models }],
+      }),
+    );
+  const priced = async (machineId: string) =>
+    w.sql(
+      "SELECT model, priced_input, priced_output, priced_cache_write, priced_cache_read FROM usage_daily WHERE machine_id = ?1 ORDER BY model",
+      machineId,
+    );
+  const fast = { input: 250, output: 500, cache_write: 750, cache_read: 1000 };
+
+  test("stores them; a model without them gets none", async () => {
+    const m = await w.createMachine();
+    const res = await upload3(m.token, [usage("gpt-5.5", fast), usage("gpt-5.4")]);
+    expect(res.status).toBe(200);
+    expect(await priced(m.id)).toEqual([
+      {
+        model: "gpt-5.4",
+        priced_input: null,
+        priced_output: null,
+        priced_cache_write: null,
+        priced_cache_read: null,
+      },
+      {
+        model: "gpt-5.5",
+        priced_input: 250,
+        priced_output: 500,
+        priced_cache_write: 750,
+        priced_cache_read: 1000,
+      },
+    ]);
+  });
+
+  test("a change to them alone is a change; the same again is not", async () => {
+    const m = await w.createMachine();
+    await upload3(m.token, [usage("gpt-5.5", fast)]);
+    await allowNextUpload(m.id);
+    const before = await dataVersion();
+    let res = await upload3(m.token, [usage("gpt-5.5", fast)]);
+    expect(await res.json()).toMatchObject({ changed_rows: 0 });
+    expect(await dataVersion()).toBe(before);
+    await allowNextUpload(m.id);
+    res = await upload3(m.token, [usage("gpt-5.5", { ...fast, output: 600 })]);
+    expect(await res.json()).toMatchObject({ changed_rows: 1 });
+    expect(await dataVersion()).toBe(before + 1);
+    expect((await priced(m.id))[0]?.priced_output).toBe(600);
+  });
+
+  test("a format 2 upload of the same day leaves no priced counts behind", async () => {
+    const m = await w.createMachine();
+    await upload3(m.token, [usage("gpt-5.5", fast)]);
+    await allowNextUpload(m.id);
+    const res = await upload3(m.token, [usage("gpt-5.5")], 2);
+    expect(await res.json()).toMatchObject({ changed_rows: 1 });
+    expect((await priced(m.id))[0]?.priced_input).toBeNull();
+  });
+
+  test("format 2 can't carry them, and format 3 needs all four", async () => {
+    const m = await w.createMachine();
+    let res = await upload3(m.token, [usage("gpt-5.5", fast)], 2);
+    expect(res.status).toBe(400);
+    const { cache_read: _, ...three } = fast;
+    res = await upload3(m.token, [usage("gpt-5.5", three)]);
+    expect(res.status).toBe(400);
   });
 });
 

@@ -85,6 +85,8 @@ writeFileSync(
         output_tokens: 5678,
         cache_creation_input_tokens: 9000,
         cache_read_input_tokens: 120000,
+        // 5,000 of the cache writes last an hour, at 1.6 times the price.
+        cache_creation: { ephemeral_5m_input_tokens: 4000, ephemeral_1h_input_tokens: 5000 },
       },
     },
   })}\n`,
@@ -154,6 +156,21 @@ try {
     fail(`the SYSTEM task uploaded ${tokens} tokens for "${machine}", not ${wantTokens}`);
   }
   console.log(`✓ The SYSTEM task uploaded ${tokens} tokens for "${machine}"`);
+
+  // ccunified read the logs as this account too, for how requests were
+  // billed: the 1-hour cache writes are weighted in the priced counts.
+  const priced = await demo.db
+    .prepare(
+      `SELECT SUM(priced_cache_write) AS w FROM usage_daily u
+         JOIN machines m ON m.id = u.machine_id WHERE m.name = ?1`,
+    )
+    .bind(machine)
+    .first();
+  if (Math.abs((priced?.w ?? 0) - (4000 + 5000 * 1.6)) > 1e-6) {
+    showLog();
+    fail(`the priced cache writes for "${machine}" are ${priced?.w}, not ${4000 + 5000 * 1.6}`);
+  }
+  console.log(`✓ ccunified read ${user}'s logs for the surcharges`);
 
   const cached = filesIn(cache);
   if (cached.length === 0) {

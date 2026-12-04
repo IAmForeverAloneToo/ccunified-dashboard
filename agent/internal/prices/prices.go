@@ -101,6 +101,24 @@ type mdCost struct {
 	Output     *float64 `json:"output"`
 	CacheRead  *float64 `json:"cache_read"`
 	CacheWrite *float64 `json:"cache_write"`
+	// Tiers are higher rates, such as for prompts over a size (see Rules).
+	Tiers []struct {
+		Input      *float64 `json:"input"`
+		Output     *float64 `json:"output"`
+		CacheRead  *float64 `json:"cache_read"`
+		CacheWrite *float64 `json:"cache_write"`
+		Tier       struct {
+			Type string `json:"type"`
+			Size int64  `json:"size"`
+		} `json:"tier"`
+	} `json:"tiers"`
+	// ContextOver200k is the older way to give rates for prompts over 200K tokens.
+	ContextOver200k *struct {
+		Input      *float64 `json:"input"`
+		Output     *float64 `json:"output"`
+		CacheRead  *float64 `json:"cache_read"`
+		CacheWrite *float64 `json:"cache_write"`
+	} `json:"context_over_200k"`
 }
 
 type llCost struct {
@@ -108,6 +126,19 @@ type llCost struct {
 	Output     *float64 `json:"output_cost_per_token"`
 	CacheWrite *float64 `json:"cache_creation_input_token_cost"`
 	CacheRead  *float64 `json:"cache_read_input_token_cost"`
+	// The rest are for Rules.
+	CacheWrite1h     *float64 `json:"cache_creation_input_token_cost_above_1hr"`
+	InputPriority    *float64 `json:"input_cost_per_token_priority"`
+	OutputPriority   *float64 `json:"output_cost_per_token_priority"`
+	ReadPriority     *float64 `json:"cache_read_input_token_cost_priority"`
+	ProviderSpecific struct {
+		Fast *float64 `json:"fast"`
+		US   *float64 `json:"us"`
+	} `json:"provider_specific_entry"`
+	// long are the rates for prompts over longAbove tokens, from keys such as
+	// input_cost_per_token_above_272k_tokens.
+	longAbove int64
+	long      [4]*float64
 }
 
 // Parse reads the lists' JSON (models.dev's api.json and LiteLLM's
@@ -141,6 +172,7 @@ func Parse(modelsDev, liteLLM []byte) *Lists {
 		for key, raw := range entries {
 			var c llCost
 			if json.Unmarshal(raw, &c) == nil {
+				readLongRates(&c, raw)
 				l.liteLLM[strings.ToLower(key)] = c
 			}
 		}

@@ -7,15 +7,17 @@ import { z } from "zod";
 // their payloads against that JSON Schema and the shared examples in
 // schema/examples/.
 //
-// Format 2 carries usage from every tool ccusage reads (Claude Code, Codex,
-// Gemini CLI, …). Format 1, from ccunified 0.1, carries Claude Code only and
-// is still accepted.
+// Format 3 adds, per model, the token counts weighted by the vendors'
+// surcharges (`priced`), for working out costs from the dashboard's own
+// prices. Format 2 carries usage from every tool ccusage reads (Claude Code,
+// Codex, Gemini CLI, …). Format 1, from ccunified 0.1, carries Claude Code
+// only. Both are still accepted.
 
 /** The newest upload format. */
-export const INGEST_SCHEMA_VERSION = 2;
+export const INGEST_SCHEMA_VERSION = 3;
 
 /** Every upload format this dashboard accepts, oldest first. */
-export const INGEST_SCHEMA_VERSIONS = [1, 2] as const;
+export const INGEST_SCHEMA_VERSIONS = [1, 2, 3] as const;
 
 /** Upper bounds that keep a single upload small. The agent splits larger backfills. */
 export const LIMITS = {
@@ -61,18 +63,47 @@ export const ModelUsage = z.strictObject({
   cost_usd: z.number().min(0).max(1_000_000_000),
 });
 
-const models = z
-  .array(ModelUsage)
-  .max(LIMITS.maxModelsPerDay)
-  .refine((list) => new Set(list.map((m) => m.model)).size === list.length, {
-    message: "each model may appear only once per day",
-  });
+/**
+ * A priced token count: tokens weighted by what the vendor charges on top of
+ * the base price, such as Fast mode, long prompts, 1-hour cache writes or
+ * US-only inference. The surcharges multiply token counts by at most a few
+ * dozen.
+ */
+const pricedCount = z
+  .number()
+  .min(0)
+  .max(MAX_TOKENS * 1000);
+
+/**
+ * Format 3: the token counts weighted by the vendors' surcharges, so that a
+ * cost is these numbers times the base price of each kind of token. Left out
+ * when they equal the token counts (no surcharges, or none known).
+ */
+export const Priced = z.strictObject({
+  input: pricedCount,
+  output: pricedCount,
+  cache_write: pricedCount,
+  cache_read: pricedCount,
+});
+
+const modelList = <T extends z.ZodType<{ model: string }>>(model: T) =>
+  z
+    .array(model)
+    .max(LIMITS.maxModelsPerDay)
+    .refine((list) => new Set(list.map((m) => m.model)).size === list.length, {
+      message: "each model may appear only once per day",
+    });
 
 /** One tool's usage on one day, split by model. */
 export const DayUsage = z.strictObject({
   date: z.iso.date(),
   source: SourceId,
-  models,
+  models: modelList(ModelUsage),
+});
+
+/** Format 3: a day whose models may say their priced token counts. */
+const DayUsageV3 = DayUsage.extend({
+  models: modelList(ModelUsage.extend({ priced: Priced.optional() })),
 });
 
 const isoDate = z.iso.date();
@@ -105,30 +136,35 @@ const V1 = z.strictObject({
   days: z.array(DayUsage.extend({ source: z.literal("claude") })).max(LIMITS.maxDaysPerUpload),
 });
 
-const V2 = z
-  .strictObject({
-    schema_version: z.literal(2),
-    agent,
-    timezone: z.string().min(1).max(64),
-    range,
-    /**
-     * The tools this upload covers: every tool ccusage looked for, whether or
-     * not it found any usage. Only these tools' rows in the range are replaced.
-     */
-    sources: z.array(SourceId).min(1).max(LIMITS.maxSources),
-    days: z.array(DayUsage).max(LIMITS.maxEntriesPerUpload),
-  })
-  .refine((p) => new Set(p.sources).size === p.sources.length, {
-    message: "each source may appear only once",
-    path: ["sources"],
-  })
-  .refine((p) => p.days.every((d) => p.sources.includes(d.source)), {
-    message: "every day's source must be listed in sources",
-    path: ["days"],
-  });
+/** Formats 2 and 3: every tool's usage, one entry per tool and day. */
+const everyTool = <V extends number, D extends z.ZodType<{ source: string }>>(version: V, day: D) =>
+  z
+    .strictObject({
+      schema_version: z.literal(version),
+      agent,
+      timezone: z.string().min(1).max(64),
+      range,
+      /**
+       * The tools this upload covers: every tool ccusage looked for, whether or
+       * not it found any usage. Only these tools' rows in the range are replaced.
+       */
+      sources: z.array(SourceId).min(1).max(LIMITS.maxSources),
+      days: z.array(day).max(LIMITS.maxEntriesPerUpload),
+    })
+    .refine((p) => new Set(p.sources).size === p.sources.length, {
+      message: "each source may appear only once",
+      path: ["sources"],
+    })
+    .refine((p) => p.days.every((d) => p.sources.includes(d.source)), {
+      message: "every day's source must be listed in sources",
+      path: ["days"],
+    });
+
+const V2 = everyTool(2, DayUsage);
+const V3 = everyTool(3, DayUsageV3);
 
 export const IngestPayload = z
-  .discriminatedUnion("schema_version", [V1, V2])
+  .discriminatedUnion("schema_version", [V1, V2, V3])
   .refine((p) => p.range.from <= p.range.to, {
     message: "range.from must not be after range.to",
     path: ["range"],
@@ -149,6 +185,7 @@ export const IngestPayload = z
 export type IngestPayload = z.infer<typeof IngestPayload>;
 export type DayUsage = z.infer<typeof DayUsage>;
 export type ModelUsage = z.infer<typeof ModelUsage>;
+export type Priced = z.infer<typeof Priced>;
 
 /** The tools an upload covers; format 1 is Claude Code only. */
 export function sourcesOf(p: IngestPayload): string[] {

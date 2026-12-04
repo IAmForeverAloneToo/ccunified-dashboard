@@ -13,13 +13,15 @@ import (
 	"time"
 )
 
-// Upload formats. Format 2 carries usage from every tool ccusage reads;
-// format 1 carries Claude Code only and is all that dashboards from
-// ccunified 0.1 accept.
+// Upload formats. Format 3 adds each model's priced token counts (see
+// Priced); format 2 carries usage from every tool ccusage reads; format 1
+// carries Claude Code only and is all that dashboards from ccunified 0.1
+// accept.
 const (
 	SchemaV1      = 1
 	SchemaV2      = 2
-	SchemaVersion = SchemaV2 // the newest format this agent produces
+	SchemaV3      = 3
+	SchemaVersion = SchemaV3 // the newest format this agent produces
 )
 
 // Limits mirrored from the Worker. Larger backfills are split into several uploads.
@@ -32,6 +34,7 @@ const (
 	MaxSources          = 64
 	MaxModelsPerDay     = 50
 	maxTokens           = 1_000_000_000_000_000
+	maxPriced           = maxTokens * 1000
 	maxCostUSD          = 1_000_000_000
 )
 
@@ -81,6 +84,19 @@ type Model struct {
 	CacheCreationTokens int64   `json:"cache_creation_tokens"`
 	CacheReadTokens     int64   `json:"cache_read_tokens"`
 	CostUSD             float64 `json:"cost_usd"`
+	// Priced (format 3) are the token counts weighted by the vendor's
+	// surcharges; nil when they equal the token counts.
+	Priced *Priced `json:"priced,omitempty"`
+}
+
+// Priced are token counts weighted by what the vendor charges on top of its
+// base prices (Fast mode, long prompts, 1-hour cache writes, US-only
+// inference): a cost is these times the base price of each kind of token.
+type Priced struct {
+	Input      float64 `json:"input"`
+	Output     float64 `json:"output"`
+	CacheWrite float64 `json:"cache_write"`
+	CacheRead  float64 `json:"cache_read"`
 }
 
 var (
@@ -97,8 +113,8 @@ func (p *Payload) Validate() error {
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 
 	v1 := p.SchemaVersion == SchemaV1
-	if !v1 && p.SchemaVersion != SchemaV2 {
-		fail("schema_version: got %d, want %d or %d", p.SchemaVersion, SchemaV1, SchemaV2)
+	if p.SchemaVersion < SchemaV1 || p.SchemaVersion > SchemaVersion {
+		fail("schema_version: got %d, want %d to %d", p.SchemaVersion, SchemaV1, SchemaVersion)
 	}
 	if !versionRe.MatchString(p.Agent.Version) {
 		fail("agent.version: invalid %q", p.Agent.Version)
@@ -208,6 +224,19 @@ func (p *Payload) Validate() error {
 			}
 			if math.IsNaN(m.CostUSD) || m.CostUSD < 0 || m.CostUSD > maxCostUSD {
 				fail("%s.cost_usd: out of range (%v)", at, m.CostUSD)
+			}
+			if m.Priced != nil {
+				if p.SchemaVersion < SchemaV3 {
+					fail("%s.priced: not part of format %d", at, p.SchemaVersion)
+				}
+				for name, v := range map[string]float64{
+					"input": m.Priced.Input, "output": m.Priced.Output,
+					"cache_write": m.Priced.CacheWrite, "cache_read": m.Priced.CacheRead,
+				} {
+					if math.IsNaN(v) || v < 0 || v > maxPriced {
+						fail("%s.priced.%s: out of range (%v)", at, name, v)
+					}
+				}
 			}
 		}
 	}

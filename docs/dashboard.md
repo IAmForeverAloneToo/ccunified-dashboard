@@ -315,8 +315,34 @@ everything can see the choice and the prices.
   empty to drop its custom price.
 
 A change applies to all history, and every total, chart and table follows
-it. The dashboard keeps daily totals rather than single requests, so with the
-price lists or custom prices, long-context surcharges (such as Claude's higher
-rate past 200,000 input tokens) and the 1-hour cache-write rate aren't
-applied; ccusage applies them.
+it.
+
+With the price lists or custom prices, the prices are a model's base prices,
+and what its maker charges on top applies as multiples of them, as on the
+maker's bill:
+
+| Surcharge | For example |
+|---|---|
+| **Fast mode** (OpenAI's priority processing) | GPT-5.5 2.5×, GPT-5.4 and earlier 2×, Claude Opus 5.5 2× |
+| **Long prompts**, for every token of the request | GPT-5.4 and later above 272,000 tokens: 2× input and cache reads, 1.5× output; Claude Haiku 5.5 above 100,000 tokens: 5× |
+| **1-hour cache writes** (Claude) | 1.6× the cache-write price (2× input against 1.25×) |
+| **US-only inference** (Claude) | 1.1× |
+
+The multiples come from the same price lists (and, for a few models whose
+entries don't give them, the values ccusage itself uses). Each machine reads
+its logs for how its requests were billed and sends, with each day's token
+counts, the same counts weighted by these multiples; the dashboard prices
+those. This needs ccunified 0.8 or later on the dashboard and the machines;
+usage uploaded by older machines is priced by its token counts alone. Machines
+upload their history again once the dashboard is updated, so past days are
+corrected as far back as their logs go (Claude Code keeps 30 days by default).
+Usage of tools other than Claude Code and Codex is priced by its token counts.
+
+None of the three choices can include requests the tools never write to their
+logs (Claude Code doesn't log some of its background requests, such as
+compaction and session titles, and Codex doesn't log remote compaction or
+cloud tasks), or what a cloud provider charges on top of the maker's prices
+(such as Amazon Bedrock's and Google Cloud's regional endpoints, 10% more than
+global ones from the Claude 4.5 models on): enter such prices as custom
+prices.
 

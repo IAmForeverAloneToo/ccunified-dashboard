@@ -42,16 +42,24 @@ export async function ingest(c: Context<AppEnv>): Promise<Response> {
   }
 
   const rows = payload.days.flatMap((d) =>
-    d.models.map((m) => ({
-      source: d.source,
-      day: d.date,
-      model: m.model,
-      i: m.input_tokens,
-      o: m.output_tokens,
-      cc: m.cache_creation_tokens,
-      cr: m.cache_read_tokens,
-      cost: m.cost_usd,
-    })),
+    d.models.map((m) => {
+      // Format 3's priced token counts; null when the token counts apply.
+      const priced = "priced" in m ? m.priced : undefined;
+      return {
+        source: d.source,
+        day: d.date,
+        model: m.model,
+        i: m.input_tokens,
+        o: m.output_tokens,
+        cc: m.cache_creation_tokens,
+        cr: m.cache_read_tokens,
+        cost: m.cost_usd,
+        pi: priced?.input ?? null,
+        po: priced?.output ?? null,
+        pcw: priced?.cache_write ?? null,
+        pcr: priced?.cache_read ?? null,
+      };
+    }),
   );
   const keep = rows.map((r) => `${r.source}|${r.day}|${r.model}`);
   const db = c.env.DB;
@@ -105,11 +113,14 @@ export async function ingest(c: Context<AppEnv>): Promise<Response> {
     db
       .prepare(
         `INSERT INTO usage_daily (machine_id, source, day, model, input_tokens, output_tokens,
-                                  cache_creation_tokens, cache_read_tokens, cost_usd, updated_at)
+                                  cache_creation_tokens, cache_read_tokens, cost_usd, updated_at,
+                                  priced_input, priced_output, priced_cache_write, priced_cache_read)
          SELECT ?1, json_extract(value, '$.source'), json_extract(value, '$.day'),
                 json_extract(value, '$.model'), json_extract(value, '$.i'),
                 json_extract(value, '$.o'), json_extract(value, '$.cc'),
-                json_extract(value, '$.cr'), json_extract(value, '$.cost'), ?2
+                json_extract(value, '$.cr'), json_extract(value, '$.cost'), ?2,
+                json_extract(value, '$.pi'), json_extract(value, '$.po'),
+                json_extract(value, '$.pcw'), json_extract(value, '$.pcr')
            FROM json_each(?3) WHERE true
          ON CONFLICT (machine_id, source, day, model) DO UPDATE SET
                 input_tokens = excluded.input_tokens,
@@ -117,12 +128,20 @@ export async function ingest(c: Context<AppEnv>): Promise<Response> {
                 cache_creation_tokens = excluded.cache_creation_tokens,
                 cache_read_tokens = excluded.cache_read_tokens,
                 cost_usd = excluded.cost_usd,
+                priced_input = excluded.priced_input,
+                priced_output = excluded.priced_output,
+                priced_cache_write = excluded.priced_cache_write,
+                priced_cache_read = excluded.priced_cache_read,
                 updated_at = excluded.updated_at
           WHERE usage_daily.input_tokens IS NOT excluded.input_tokens
              OR usage_daily.output_tokens IS NOT excluded.output_tokens
              OR usage_daily.cache_creation_tokens IS NOT excluded.cache_creation_tokens
              OR usage_daily.cache_read_tokens IS NOT excluded.cache_read_tokens
-             OR usage_daily.cost_usd IS NOT excluded.cost_usd`,
+             OR usage_daily.cost_usd IS NOT excluded.cost_usd
+             OR usage_daily.priced_input IS NOT excluded.priced_input
+             OR usage_daily.priced_output IS NOT excluded.priced_output
+             OR usage_daily.priced_cache_write IS NOT excluded.priced_cache_write
+             OR usage_daily.priced_cache_read IS NOT excluded.priced_cache_read`,
       )
       .bind(machine.id, now, JSON.stringify(rows)),
     ...newTools,

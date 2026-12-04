@@ -153,6 +153,8 @@ const GENERATE: Record<Tool, (machines: [MachineLogs, MachineLogs]) => void> = {
           input: 800,
           output: 21000,
           create: 90000,
+          // Most of its cache writes last an hour, which costs more.
+          create1h: 70000,
           read: 1400000,
         },
         {
@@ -179,7 +181,8 @@ const GENERATE: Record<Tool, (machines: [MachineLogs, MachineLogs]) => void> = {
           input: 2000,
           output: 9000,
           create: 15000,
-          read: 250000,
+          // Under 100,000 tokens in all: above, Haiku 5.5 costs more.
+          read: 60000,
         },
       ],
     ];
@@ -200,6 +203,14 @@ const GENERATE: Record<Tool, (machines: [MachineLogs, MachineLogs]) => void> = {
               output_tokens: p.output,
               cache_creation_input_tokens: p.create,
               cache_read_input_tokens: p.read,
+              ...("create1h" in p && p.create1h !== undefined
+                ? {
+                    cache_creation: {
+                      ephemeral_5m_input_tokens: p.create - p.create1h,
+                      ephemeral_1h_input_tokens: p.create1h,
+                    },
+                  }
+                : {}),
             },
           },
         }),
@@ -213,7 +224,7 @@ const GENERATE: Record<Tool, (machines: [MachineLogs, MachineLogs]) => void> = {
     });
   },
 
-  /** One Codex session on the first machine: two requests, the second a day later. */
+  /** One Codex session on the first machine: two requests, the second a day later in Fast mode. */
   codex([m]) {
     const start = at(3, 0);
     const later = at(2, 30);
@@ -258,6 +269,11 @@ const GENERATE: Record<Tool, (machines: [MachineLogs, MachineLogs]) => void> = {
             model_context_window: 272000,
           },
         },
+      },
+      {
+        timestamp: later.toISOString(),
+        type: "event_msg",
+        payload: { type: "thread_settings_applied", thread_settings: { service_tier: "priority" } },
       },
       {
         timestamp: later.toISOString(),
@@ -363,6 +379,8 @@ export function ccusageTotals(
   m: MachineLogs,
   timezone: string,
   days?: { since: string; until: string },
+  /** A ccusage config file, such as one with price overrides. */
+  config?: string,
 ): {
   total: Totals;
   byTool: Record<string, Totals>;
@@ -373,7 +391,16 @@ export function ccusageTotals(
     : [];
   const out = execFileSync(
     ccusage,
-    ["daily", "--json", "--by-agent", "--timezone", timezone, "--offline", ...range],
+    [
+      "daily",
+      "--json",
+      "--by-agent",
+      "--timezone",
+      timezone,
+      "--offline",
+      ...range,
+      ...(config ? ["--config", config] : []),
+    ],
     {
       env: { PATH: process.env.PATH, HOME: m.home, CLAUDE_CONFIG_DIR: m.claudeDir },
       maxBuffer: 64 << 20,

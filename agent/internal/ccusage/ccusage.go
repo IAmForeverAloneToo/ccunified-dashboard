@@ -23,6 +23,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/IAmForeverAloneToo/ccunified-dashboard/agent/internal/payload"
 )
 
 //go:embed pinned.json
@@ -136,6 +138,9 @@ type ModelUsage struct {
 	CacheCreationTokens int64
 	CacheReadTokens     int64
 	CostUSD             float64
+	// Priced are the token counts weighted by the vendor's surcharges, when
+	// the syncer worked them out (upload format 3).
+	Priced *payload.Priced
 }
 
 // Day is one tool's usage on one calendar day (in the requested time zone).

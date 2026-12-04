@@ -94,7 +94,9 @@ let network: ConstructorParameters<typeof Machine>[4];
 /**
  * The price lists the machines download: Claude models on models.dev (as
  * Anthropic's entries) and GPT models on LiteLLM, each at its own made-up
- * price; other models aren't listed. Filled in once the logs are known.
+ * price; other models aren't listed. Filled in once the logs are known. The
+ * prices keep Anthropic's proportions (a cache write 1.25 times input), on
+ * which the 1-hour write rate (2 times input) depends.
  */
 const PRICES = {
   modelsDev: { anthropic: { models: {} as Record<string, unknown> } },
@@ -102,6 +104,12 @@ const PRICES = {
 };
 /** Each listed model's price: input, output, cache write, cache read per million tokens. */
 const listed = new Map<string, number[]>();
+/**
+ * A ccusage config giving the listed models their made-up prices: ccusage
+ * then works out, request by request with its own rules (1-hour cache writes,
+ * Fast mode), what the dashboard's price lists must come to.
+ */
+let listedPricesConfig: string;
 
 test.beforeAll(async () => {
   test.setTimeout(10 * 60_000);
@@ -150,7 +158,7 @@ test.beforeAll(async () => {
   );
   [...models].forEach((model, i) => {
     const name = model.slice(model.lastIndexOf("/") + 1);
-    const price = [1 + i, 5 + i, 1.25 + i, 0.1 * (i + 1)] as [number, number, number, number];
+    const price = [1, 5, 1.25, 0.1].map((p) => p * (1 + i)) as [number, number, number, number];
     if (name.startsWith("claude-")) {
       const [input, output, cache_write, cache_read] = price;
       PRICES.modelsDev.anthropic.models[name] = {
@@ -169,6 +177,25 @@ test.beforeAll(async () => {
     }
     listed.set(model, price);
   });
+  listedPricesConfig = join(root, "listed-prices.json");
+  writeFileSync(
+    listedPricesConfig,
+    JSON.stringify({
+      defaults: {
+        pricingOverrides: Object.fromEntries(
+          [...listed].map(([model, [input, output, write, read]]) => [
+            model,
+            {
+              inputCostPerToken: (input as number) / 1e6,
+              outputCostPerToken: (output as number) / 1e6,
+              cacheCreationInputTokenCost: (write as number) / 1e6,
+              cacheReadInputTokenCost: (read as number) / 1e6,
+            },
+          ]),
+        ),
+      },
+    }),
+  );
   logs.machines.forEach((m, i) => {
     const e = expected[i];
     if (!e) return;
@@ -348,6 +375,52 @@ function expectSameAsCcusage(
     }
   });
   expect(Object.keys(actual.tools).sort()).toEqual(wantTools.sort());
+}
+
+/**
+ * What a machine's usage costs with the dashboard's price lists: for the
+ * models in the lists, Claude Code's and Codex's usage as ccusage prices it
+ * at the listed prices (its logs say how each request was billed), and other
+ * tools' usage at the listed prices alone; other models keep ccusage's cost.
+ */
+function listsCost(
+  m: (typeof logs.machines)[number],
+  base: ReturnType<typeof ccusageTotals>,
+): number {
+  const atListed = ccusageTotals(ccusagePath, m, TIMEZONE, undefined, listedPricesConfig);
+  let cost = 0;
+  for (const [tool, models] of Object.entries(base.byToolModel)) {
+    for (const [model, t] of Object.entries(models)) {
+      const p = listed.get(model);
+      if (!p) cost += t.cost_usd;
+      else if (tool === "claude" || tool === "codex")
+        cost += atListed.byToolModel[tool]?.[model]?.cost_usd ?? Number.NaN;
+      else
+        cost +=
+          (t.input_tokens * (p[0] as number) +
+            t.output_tokens * (p[1] as number) +
+            t.cache_creation_tokens * (p[2] as number) +
+            t.cache_read_tokens * (p[3] as number)) /
+          1e6;
+    }
+  }
+  return cost;
+}
+
+/** Sets how the dashboard works out costs. */
+async function setPricing(mode: string) {
+  const status = await page.evaluate(
+    async (m) =>
+      (
+        await fetch("/api/prices", {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ mode: m }),
+        })
+      ).status,
+    mode,
+  );
+  expect(status).toBe(200);
 }
 
 function expectSameTotals(actual: Totals | undefined, want: Totals) {
@@ -708,7 +781,7 @@ test("filters show exactly what ccusage reports for those machines, tools and mo
   );
 });
 
-test("with the price lists, costs are each model's tokens at its listed price", async () => {
+test("with the price lists, costs are each model's tokens at its listed price, surcharges included", async () => {
   // The machines sent the prices of the dashboard's models when they synced.
   const prices = (await page.evaluate(
     async () => (await (await fetch("/api/prices")).json()).models,
@@ -722,41 +795,23 @@ test("with the price lists, costs are each model's tokens at its listed price", 
     const row = prices.find((r) => r.model === model);
     expect((row?.models_dev ?? row?.litellm)?.input, model).toBeCloseTo(p[0] as number);
   }
-  const setMode = (mode: string) =>
-    page.evaluate(
-      async (m) =>
-        (
-          await fetch("/api/prices", {
-            method: "PATCH",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ mode: m }),
-          })
-        ).status,
-      mode,
-    );
-  expect(await setMode("lists")).toBe(200);
-  let want = 0;
-  for (const e of expected) {
-    for (const models of Object.values(e.byToolModel)) {
-      for (const [model, t] of Object.entries(models)) {
-        const p = listed.get(model);
-        want += p
-          ? (t.input_tokens * (p[0] as number) +
-              t.output_tokens * (p[1] as number) +
-              t.cache_creation_tokens * (p[2] as number) +
-              t.cache_read_tokens * (p[3] as number)) /
-            1e6
-          : t.cost_usd;
-      }
-    }
-  }
+  await setPricing("lists");
+  // Each machine's cost includes Fast mode and 1-hour cache writes, as
+  // ccusage works them out request by request.
+  const perMachine = logs.machines.map((m, i) => listsCost(m, expected[i] as (typeof expected)[0]));
+  const totals = await dashboardTotals();
+  NAMES.forEach((name, i) => {
+    if (allTokens((expected[i] as (typeof expected)[0]).total) > 0)
+      expect(totals.machines[name]?.cost_usd, name).toBeCloseTo(perMachine[i] as number, 6);
+  });
+  const want = perMachine.reduce((a, b) => a + b, 0);
   await page.goto(`${DASHBOARD}/?range=all`);
   const cost = page
     .locator(".tile")
     .filter({ has: page.locator(".tile-label", { hasText: /^Estimated cost$/ }) })
     .locator(".tile-value");
   await expect(cost).toHaveText(money(want));
-  expect(await setMode("ccusage")).toBe(200);
+  await setPricing("ccusage");
   await page.reload();
   await expect(cost).toHaveText(money(add(expected[0].total, expected[1].total).cost_usd));
 });
@@ -920,6 +975,18 @@ test("a script run as root sets up every account on a computer, each as its own 
         expectSameTotals(totals.machines[machineName(user)], w.total);
     });
     expect(Object.keys(totals.machines).some((n) => n.includes(carol))).toBe(false);
+    // The logs were read as each account for how requests were billed: with
+    // the price lists, the surcharges are in each account's cost.
+    await setPricing("lists");
+    const listed = await dashboardTotals();
+    [alice, bob].forEach((user, i) => {
+      const w = want[i];
+      const m = logsOf.machines[i];
+      if (w && m && allTokens(w.total) > 0)
+        expect(listed.machines[machineName(user)]?.cost_usd, user).toBeCloseTo(listsCost(m, w), 6);
+    });
+    await setPricing("ccusage");
+    expect(r.output).not.toContain("surcharges");
     // ccusage ran as each account: nothing in their homes belongs to root.
     for (const user of [alice, bob]) {
       expect(

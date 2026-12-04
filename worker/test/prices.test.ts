@@ -284,3 +284,96 @@ describe("prices most machines agree on", () => {
     expect((await sendPrices(prices)).status).toBe(200);
   });
 });
+
+describe("surcharges in the priced token counts", () => {
+  const SURCHARGED = "2026-06-11";
+  // A day of gpt-5.5 where Fast mode made every kind of token cost 2.5 times
+  // as much, and the machine's own estimate was ccusage's.
+  const fast = { input: 2.5e6, output: 2.5e6, cache_write: 0, cache_read: 2.5e6 };
+  const costOn = async (day: string, model = "gpt-5.5") => {
+    const res = await w.fetch(`/api/summary?from=${day}&to=${day}`, { cookie: viewer.cookie });
+    const body = (await res.json()) as { by_day_model: { model: string; cost_usd: number }[] };
+    return body.by_day_model.find((r) => r.model === model)?.cost_usd;
+  };
+  const setMode = (mode: string, custom?: unknown) =>
+    w.fetch("/api/prices", { ...jsonInit("PATCH", { mode, custom }), cookie: admin.cookie });
+
+  beforeAll(async () => {
+    await w.sql("UPDATE machines SET last_seen_at = last_seen_at - 5000 WHERE id = ?1", machine.id);
+    const res = await w.fetch(
+      "/agent/ingest",
+      jsonInit(
+        "POST",
+        payload({
+          schema_version: 3,
+          sources: ["codex"],
+          range: { from: SURCHARGED, to: SURCHARGED },
+          days: [
+            {
+              date: SURCHARGED,
+              source: "codex",
+              models: [
+                {
+                  model: "gpt-5.5",
+                  input_tokens: 1e6,
+                  output_tokens: 1e6,
+                  cache_creation_tokens: 0,
+                  cache_read_tokens: 1e6,
+                  cost_usd: 88.75,
+                  priced: fast,
+                },
+                {
+                  model: "gpt-5.4",
+                  input_tokens: 1e6,
+                  output_tokens: 1e6,
+                  cache_creation_tokens: 0,
+                  cache_read_tokens: 1e6,
+                  cost_usd: 17.75,
+                },
+              ],
+            },
+          ],
+        }),
+        { headers: { authorization: `Bearer ${machine.token}` } },
+      ),
+    );
+    expect(res.status).toBe(200);
+    await sendPrices({
+      "gpt-5.5": {
+        models_dev: {
+          input: 5,
+          output: 30,
+          cache_write: 5,
+          cache_read: 0.5,
+          entry: "openai/gpt-5.5",
+        },
+      },
+    });
+  });
+
+  test("ccusage mode keeps the machine's cost", async () => {
+    await setMode("ccusage");
+    expect(await costOn(SURCHARGED)).toBe(88.75);
+  });
+
+  test("list prices apply to the priced counts", async () => {
+    await setMode("lists");
+    expect(await costOn(SURCHARGED)).toBeCloseTo(2.5 * (5 + 30 + 0.5));
+  });
+
+  test("custom prices too, and in detail rows and long periods", async () => {
+    await setMode("custom", {
+      "gpt-5.5": { input: 4, output: 24, cache_write: 4, cache_read: 0.4 },
+    });
+    expect(await costOn(SURCHARGED)).toBeCloseTo(2.5 * (4 + 24 + 0.4));
+    const res = await w.fetch(`/api/summary?from=2026-01-01&to=${SURCHARGED}&detail=1`, {
+      cookie: viewer.cookie,
+    });
+    const body = (await res.json()) as { detail: { models: string[]; rows: number[][] } };
+    const gpt = body.detail.models.indexOf("gpt-5.5");
+    expect(body.detail.rows.find((r) => r[3] === gpt)?.[8]).toBeCloseTo(2.5 * (4 + 24 + 0.4));
+    // A model uploaded without priced counts is priced by its token counts.
+    expect(await costOn(SURCHARGED, "gpt-5.4")).toBeCloseTo(2.5 + 15 + 0.25);
+    await setMode("ccusage", { "gpt-5.5": null });
+  });
+});

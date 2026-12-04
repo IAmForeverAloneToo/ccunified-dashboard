@@ -144,6 +144,9 @@ func runStatus(ctx context.Context, env *Env, args []string) error {
 	if state.UploadFormat == payload.SchemaV1 {
 		row("Other tools", "the dashboard accepts Claude Code usage only; to add the other tools, run: ccunified server update")
 	}
+	if state.UploadFormat == payload.SchemaV2 {
+		row("Surcharges", "the dashboard can't take Fast mode and other surcharges yet, so costs from its own prices leave them out; to add them, run: ccunified server update")
+	}
 	if state.LatestVersion != "" && state.LatestVersion != version.Version {
 		row("Update", fmt.Sprintf("version %s is available; run: ccunified update", state.LatestVersion))
 	}

@@ -13,11 +13,14 @@ ccunified or anyone else.
 | When | What |
 |---|---|
 | Joining | The machine's name, operating system, processor type, ccunified version and upload interval |
-| Every upload | The same versions and settings, the ccusage version, the dashboard's time zone, the date range, the tools ccusage looked for, and for each day, tool and model: the tool (such as `codex`), the model name, the four token counts (input, output, cache writes, cache reads) and the estimated cost |
+| Every upload | The same versions and settings, the ccusage version, the dashboard's time zone, the date range, the tools ccusage looked for, and for each day, tool and model: the tool (such as `codex`), the model name, the four token counts (input, output, cache writes, cache reads), the same four weighted by the maker's surcharges (Fast mode, long prompts, 1-hour cache writes, US-only inference) and the estimated cost |
 
 Prompts, responses, code, file paths, project names and session details never
 leave the machine. ccusage reads the coding tools' logs locally, and ccunified
-only sends the daily totals it calculates. The upload format is defined in
+only sends the daily totals it calculates. ccunified also reads Claude Code's
+and Codex's logs itself, for each request's token counts and how it was billed
+(its model, speed setting, prompt size, cache lifetime and inference region),
+and sends only daily totals of those too. The upload format is defined in
 [`schema/ingest.schema.json`](../schema/ingest.schema.json); the dashboard
 rejects anything that doesn't match it.
 
@@ -125,7 +128,9 @@ at your own subdomain.
   administrator's own folder that isn't private yet is fixed only while it's
   empty.
 - ccusage runs **as each account**, with that account's rights and none of
-  root's or SYSTEM's, so it reads only that account's files. On Windows,
+  root's or SYSTEM's, so it reads only that account's files. So does
+  ccunified's own reading of the logs (for how requests were billed): a
+  `ccunified internal-mix` process started the same way. On Windows,
   SYSTEM logs the account on without its password (an S4U logon, as Task
   Scheduler uses for tasks that store no password); if that fails, the
   account isn't synced rather than read as SYSTEM. It gets the computer's
