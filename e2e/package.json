@@ -10,6 +10,6 @@
   "devDependencies": {
     "@playwright/test": "1.65.0",
     "@types/node": "24.19.2",
-    "miniflare": "5.20261101.0-beta"
+    "miniflare": "5.20261201.0-beta"
   }
 }
