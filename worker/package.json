@@ -17,7 +17,7 @@
     "@types/node": "24.19.2",
     "esbuild": "0.28.2",
     "miniflare": "5.20261201.0-beta",
-    "vitest": "5.0.5",
+    "vitest": "5.1.2",
     "wrangler": "4.171.0"
   }
 }
