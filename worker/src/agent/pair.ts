@@ -130,6 +130,7 @@ interface PairingRow {
   machine_name: string;
   expires_at: number;
   status: "pending" | "approved" | "denied" | "claimed";
+  replaces_machine_id: string | null;
 }
 
 /** POST /agent/pair/poll — the machine asks whether it was approved yet. */
@@ -138,7 +139,7 @@ export async function pollPairing(c: Context<AppEnv>): Promise<Response> {
   const db = c.env.DB;
   const req = await db
     .prepare(
-      `SELECT id, machine_name, expires_at, status
+      `SELECT id, machine_name, expires_at, status, replaces_machine_id
          FROM pairing_requests WHERE device_code_hash = ?1`,
     )
     .bind(await sha256Hex(body.device_code))
@@ -159,6 +160,43 @@ export async function pollPairing(c: Context<AppEnv>): Promise<Response> {
   // they may still own machines in the department (see checkOwner): someone
   // with a role there or an admin, or anyone for a machine without one.
   const token = `ccu_m_${randomToken(32)}`;
+  const tokenHash = await sha256Hex(token);
+  const settings = await getSettings(db);
+  const approved = (machineId: string) =>
+    c.json({
+      status: "approved",
+      token,
+      machine: { id: machineId, name: req.machine_name },
+      timezone: settings.timezone,
+    });
+
+  if (req.replaces_machine_id) {
+    // In the place of a machine the dashboard has: that machine gets the new
+    // key (its old one stops working), this machine's system and settings,
+    // and is active again; its name, department, owner and history stay.
+    // If it was deleted meanwhile, nothing changes and this joins as new.
+    const [, claimed] = await db.batch([
+      db
+        .prepare(
+          `UPDATE machines
+              SET token_hash = ?1, name = p.machine_name, os = p.os, arch = p.arch,
+                  agent_version = p.agent_version, sync_interval_minutes = p.sync_interval_minutes,
+                  revoked_at = NULL, removed_at = NULL, last_seen_at = NULL
+             FROM pairing_requests p
+            WHERE machines.id = ?2 AND p.id = ?3 AND p.status = 'approved'`,
+        )
+        .bind(tokenHash, req.replaces_machine_id, req.id),
+      db
+        .prepare(
+          `UPDATE pairing_requests SET status = 'claimed', machine_id = ?1
+            WHERE id = ?2 AND status = 'approved'
+              AND EXISTS (SELECT 1 FROM machines WHERE id = ?1 AND token_hash = ?3)`,
+        )
+        .bind(req.replaces_machine_id, req.id, tokenHash),
+    ]);
+    if (claimed?.meta.changes === 1) return approved(req.replaces_machine_id);
+  }
+
   const machineId = crypto.randomUUID();
   const [added] = await db.batch([
     db
@@ -175,7 +213,7 @@ export async function pollPairing(c: Context<AppEnv>): Promise<Response> {
            FROM pairing_requests p
           WHERE p.id = ?4 AND p.status = 'approved'`,
       )
-      .bind(machineId, await sha256Hex(token), now, req.id),
+      .bind(machineId, tokenHash, now, req.id),
     db
       .prepare(
         `UPDATE pairing_requests SET status = 'claimed', machine_id = ?1
@@ -184,11 +222,5 @@ export async function pollPairing(c: Context<AppEnv>): Promise<Response> {
       .bind(machineId, req.id),
   ]);
   if (added?.meta.changes !== 1) return c.json({ status: "expired" });
-  const settings = await getSettings(db);
-  return c.json({
-    status: "approved",
-    token,
-    machine: { id: machineId, name: req.machine_name },
-    timezone: settings.timezone,
-  });
+  return approved(machineId);
 }

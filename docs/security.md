@@ -79,6 +79,11 @@ at your own subdomain.
 
 ## Approving new machines
 
+- **Taking over a machine's entry** (for a re-imaged computer) is the
+  approver's choice, never the joining machine's: it can't ask to be a
+  particular machine. Approvers can pick only machines they manage, and the
+  old upload key stops working once the new machine collects its own.
+
 - A joining machine gets an **8-character code** (about 40 bits), valid for
   **10 minutes**. Only an admin, or a manager approving into their own
   department, can approve it.

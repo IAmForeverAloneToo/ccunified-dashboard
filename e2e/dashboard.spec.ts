@@ -2,6 +2,7 @@
  * The dashboard's date range picker, in Chrome and Firefox, against the demo
  * data: 90 days of usage for four machines, with some days missing.
  */
+import { createHash, randomUUID } from "node:crypto";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { day as formatDay } from "../dashboard/src/lib/format";
 import { modelFamily } from "../dashboard/src/lib/models";
@@ -1034,9 +1035,9 @@ test.describe("access control", () => {
     await logIn(page, "morgan");
     await page.goto(new URL("/approve", demo.url).href);
     await expect(page.getByRole("heading", { name: "Waiting to join" })).toHaveCount(0);
-    const department = page.getByLabel("Department");
+    const department = page.getByRole("combobox", { name: /^Department/ });
     await expect(department.locator("option")).toHaveText(["Engineering"]);
-    const owner = page.getByLabel("Owner");
+    const owner = page.getByRole("combobox", { name: /^Owner/ });
     await expect(owner.locator("option")).toHaveText([
       "Nobody: a shared machine",
       "morgan",
@@ -1685,5 +1686,128 @@ test.describe("adding many machines", () => {
         demo.db.prepare("DELETE FROM enrollment_keys WHERE id = ?1").bind(keyId),
       ]);
     }
+  });
+});
+
+test.describe("a machine taking the place of one the dashboard has", () => {
+  /** A revoked machine with some usage, as one that was re-imaged leaves behind. */
+  async function oldMachine(name: string) {
+    const id = randomUUID();
+    await demo.db.batch([
+      demo.db
+        .prepare(
+          `INSERT INTO machines (id, name, os, arch, agent_version, sync_interval_minutes, token_hash,
+                                 created_at, last_seen_at, revoked_at, tools)
+           VALUES (?1, ?2, 'windows', 'amd64', '0.6.0', 30, ?3, ?4, ?4, ?4, '["claude"]')`,
+        )
+        .bind(id, name, `old-${id}`, Date.now() - 86_400_000),
+      demo.db
+        .prepare(
+          `INSERT INTO usage_daily (machine_id, source, day, model, input_tokens, output_tokens,
+                                    cache_creation_tokens, cache_read_tokens, cost_usd, updated_at)
+           VALUES (?1, 'claude', '2026-10-01', 'claude-opus-5-5', 1, 2, 3, 4, 0.5, ?2)`,
+        )
+        .bind(id, Date.now()),
+    ]);
+    return id;
+  }
+  const poll = async (device_code: string) =>
+    (await (
+      await fetch(new URL("/agent/pair/poll", demo.url), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_code }),
+      })
+    ).json()) as { status: string; machine?: { id: string; name: string } };
+  const machineState = async (id: string) =>
+    demo.db
+      .prepare(
+        "SELECT name, revoked_at, (SELECT COUNT(*) FROM usage_daily WHERE machine_id = ?1) AS days FROM machines WHERE id = ?1",
+      )
+      .bind(id)
+      .first();
+
+  test("with a code: it keeps the old machine's name, history and place", async ({ page }) => {
+    const old = await oldMachine("Reimaged laptop");
+    const started = (await (
+      await fetch(new URL("/agent/pair/start", demo.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.77" },
+        body: JSON.stringify({
+          machine_name: "DESKTOP-NEW123",
+          os: "windows",
+          arch: "amd64",
+          agent_version: "0.8.0",
+          sync_interval_minutes: 15,
+        }),
+      })
+    ).json()) as { device_code: string; user_code: string };
+
+    await logIn(page);
+    await page.goto(new URL("/approve", demo.url).href);
+    const place = page.getByRole("combobox", { name: /^Takes the place of/ });
+    await expect(place.locator("option").first()).toHaveText("Nothing: it joins as a new machine");
+    await place.selectOption({ label: "Reimaged laptop (revoked)" });
+    // Its name, department and owner come from the old machine.
+    const ownerField = page.getByRole("combobox", { name: /^Owner/ });
+    await expect(ownerField).toBeHidden();
+    await expect(page.getByRole("textbox", { name: /^Name on the dashboard/ })).toBeHidden();
+    await page.getByLabel("Code shown on the machine").fill(started.user_code);
+    await page.locator("form").getByRole("button", { name: "Approve" }).click();
+    await expect(page.getByText("It takes the place of Reimaged laptop")).toBeVisible();
+    await expect(ownerField).toBeVisible();
+
+    expect((await poll(started.device_code)).machine).toEqual({ id: old, name: "Reimaged laptop" });
+    // Active again, with its history: no second "Reimaged laptop".
+    expect(await machineState(old)).toEqual({ name: "Reimaged laptop", revoked_at: null, days: 1 });
+    const named = await demo.db
+      .prepare("SELECT COUNT(*) AS n FROM machines WHERE name LIKE 'Reimaged laptop%'")
+      .first();
+    expect(named).toEqual({ n: 1 });
+  });
+
+  test("from the enrollment list: each row can take a machine's place", async ({ page }) => {
+    const old = await oldMachine("Lab station 7");
+    const key = `ccu_e_${randomUUID().replaceAll("-", "")}`;
+    await demo.db
+      .prepare(
+        "INSERT INTO enrollment_keys (id, name, key_hash, created_at) VALUES (?1, 'Lab', ?2, ?3)",
+      )
+      .bind(randomUUID(), createHash("sha256").update(key).digest("hex"), Date.now())
+      .run();
+    const res = await fetch(new URL("/agent/enroll", demo.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        enroll_key: key,
+        machine_name: "lab-7-reimaged",
+        os: "linux",
+        arch: "amd64",
+        agent_version: "0.8.0",
+        sync_interval_minutes: 30,
+      }),
+    });
+    const { device_code } = (await res.json()) as { device_code: string };
+
+    await logIn(page);
+    await page.goto(new URL("/approve", demo.url).href);
+    const row = page.locator("tbody tr").filter({ hasText: "lab-7-reimaged" });
+    await row.getByRole("button", { name: "What lab-7-reimaged takes the place of" }).click();
+    const dialog = page.getByRole("dialog", {
+      name: "What does lab-7-reimaged take the place of?",
+    });
+    await dialog
+      .getByLabel("Takes the place of")
+      .selectOption({ label: "Lab station 7 (revoked)" });
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect(row.getByRole("button", { name: /takes the place of/ })).toHaveText(
+      "Lab station 7",
+    );
+    await row.getByRole("checkbox").check();
+    await page.getByRole("button", { name: "Approve 1" }).click();
+    await expect(page.getByText("Approved 1 machine")).toBeVisible();
+
+    expect((await poll(device_code)).machine).toEqual({ id: old, name: "Lab station 7" });
+    expect(await machineState(old)).toEqual({ name: "Lab station 7", revoked_at: null, days: 1 });
   });
 });

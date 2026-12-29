@@ -212,13 +212,18 @@ it) until you click **Done**. Recovery codes for two-factor work the same way.
 
 Type the code a new machine shows, pick its **Department** and **Owner**, and
 **Approve** or **Deny** it; see [Add machines](adding-machines.md#join-a-machine).
+For a computer the dashboard already has (re-imaged, or set up again), pick
+that machine under **Takes the place of** instead: it keeps the machine's
+name, department, owner and history (see
+[Set up a machine again](adding-machines.md#set-up-a-machine-again)).
 Managers approve machines into a department they manage; admins may leave the
 department out. Only admins see the list of machines waiting with a code.
 
 Machines that joined with an enrollment key are listed under **Joined with an
 enrollment key**, with the department and owner they get from the key. Tick
 some (or tick the header to pick them all) and **Approve** or **Deny** them
-together; hundreds go in batches of 200, and if a batch fails, the message says
+together. The last column says what each one takes the place of: **A new
+machine**, or a machine you picked for it; hundreds go in batches of 200, and if a batch fails, the message says
 how many were done and the rest stay ticked to try again. Managers see those of
 the departments they manage. The badge on
 **Approvals** counts every machine waiting that you can approve.

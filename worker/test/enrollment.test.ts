@@ -216,6 +216,62 @@ describe("approving enrolled machines", () => {
     }
   });
 
+  test("re-imaged machines take the places of machines the dashboard has, in bulk", async () => {
+    const { key } = await newKey(admin, { department_id: eng });
+    const oldA = await w.createMachine({ name: "lab-01", department: eng, owner: member.id });
+    const oldB = await w.createMachine({ name: "lab-02", department: eng });
+    await w.sql("UPDATE machines SET revoked_at = 1 WHERE id = ?1", oldB.id);
+    const a = await enrolled(key, "LAB-01-NEW");
+    const b = await enrolled(key, "lab-02");
+    const c = await enrolled(key, "lab-03");
+    const ids = { a: await idOf("LAB-01-NEW"), b: await idOf("lab-02"), c: await idOf("lab-03") };
+    const res = await send(manager, "POST", "/api/pairing/decide", {
+      ids: [ids.a, ids.b, ids.c],
+      approve: true,
+      replaces: { [ids.a]: oldA.id, [ids.b]: oldB.id },
+    });
+    expect(res.status).toBe(200);
+    // Each takes the machine's own name; the third joins as a new machine.
+    expect(((await res.json()) as { names: Record<string, string> }).names).toEqual({
+      [ids.a]: "lab-01",
+      [ids.b]: "lab-02",
+      [ids.c]: "lab-03",
+    });
+    expect((await poll(a.device_code)).machine).toEqual({ id: oldA.id, name: "lab-01" });
+    expect((await poll(b.device_code)).machine).toEqual({ id: oldB.id, name: "lab-02" });
+    const third = (await poll(c.device_code)).machine;
+    expect(third?.id).not.toBe(oldA.id);
+    expect(third?.id).not.toBe(oldB.id);
+    // The machine keeps its owner (the key gives none), and is active again.
+    const [m] = await w.sql("SELECT owner_id, revoked_at FROM machines WHERE id = ?1", oldA.id);
+    expect(m).toEqual({ owner_id: member.id, revoked_at: null });
+  });
+
+  test("taking a place: only machines the manager manages, each once", async () => {
+    const { key } = await newKey(admin, { department_id: eng });
+    const designs = await w.createMachine({ name: "design-pc", department: design });
+    const engs = await w.createMachine({ name: "eng-pc", department: eng });
+    await enrolled(key, "one");
+    await enrolled(key, "two");
+    const [one, two] = [await idOf("one"), await idOf("two")];
+    let res = await send(manager, "POST", "/api/pairing/decide", {
+      ids: [one],
+      approve: true,
+      replaces: { [one]: designs.id },
+    });
+    expect(res.status).toBe(403);
+    res = await send(manager, "POST", "/api/pairing/decide", {
+      ids: [one, two],
+      approve: true,
+      replaces: { [one]: engs.id, [two]: engs.id },
+    });
+    expect(await res.json()).toMatchObject({ error: "same_machine_twice" });
+    // Nothing was approved by the refused requests.
+    expect((await waitingFor(admin)).map((r) => r.machine_name)).toEqual(
+      expect.arrayContaining(["one", "two"]),
+    );
+  });
+
   test("a name taken while it waited gets a number when approved", async () => {
     const { key } = await newKey(admin);
     const req = await enrolled(key, "renamed-later");

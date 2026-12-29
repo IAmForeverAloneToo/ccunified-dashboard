@@ -78,6 +78,13 @@ Joining uses a device-code flow, like signing in to a TV app:
    every 5 seconds. The first poll after approval creates the machine and
    returns its upload key, exactly once.
 
+If the approver picked a machine for it to take the place of (`replaces`),
+that poll gives the existing machine the new upload key instead of creating
+one, in the same transaction that hands the key out: the machine keeps its id,
+name, department, owner and history, its old key stops working, and it's
+active again. Its history uploads then replace that machine's rows. If the
+machine was deleted in the meantime, the request joins as a new machine.
+
 With an **enrollment key** (`ccunified setup --enroll-key`), there's no code
 to show and nobody waits at the machine:
 

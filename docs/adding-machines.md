@@ -218,7 +218,29 @@ uploading.
 
 ## Set up a machine again
 
-Running `ccunified setup` again on a connected machine asks before replacing
-its settings, and the machine gets a new upload key. If it joins again, it
-becomes a new machine on the dashboard; revoke the old entry, or approve the
-new one under a different name (names must be unique among active machines).
+When a computer the dashboard already has joins again (it was re-imaged, or
+ccunified was uninstalled and set up again), approve it in the old machine's
+place, so it doesn't become a second machine:
+
+- **With a code:** on the Approvals page, pick the old machine under **Takes
+  the place of**, then type the code and **Approve**.
+- **With an enrollment key:** in the list of machines that joined with a key,
+  click **A new machine** on its row, pick the old machine, click **Done**,
+  then tick it and **Approve** as usual.
+
+The joining machine takes over the old machine's entry: its name,
+department, owner and history stay. It gets a new upload key, and the old
+machine's key stops working the moment the new one collects its own. A
+revoked or removed machine comes back as active (if another machine has
+taken its name since, it gets a number, like `LAPTOP-2`). The machine then
+uploads its history again, and the days its logs still cover replace that
+machine's own rows, so nothing is counted twice. Days older than its logs
+keep what the dashboard had.
+
+You can pick any machine you manage, active or not; each can be taken over
+by one approved machine at a time. Approving a machine as new instead makes
+it a separate machine: usage from logs the old entry already uploaded is
+then counted twice, unless you remove the old entry with its usage.
+
+Running `ccunified setup` again on a machine that is still connected asks
+before replacing its settings, and gets a new upload key the same way.

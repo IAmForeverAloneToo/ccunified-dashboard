@@ -1,6 +1,14 @@
 import { isAdmin } from "../lib/access";
-import { ApiError, api, type Department, type PairingRequest, type User } from "../lib/api";
-import { fill, h, toast } from "../lib/dom";
+import {
+  ApiError,
+  api,
+  type Department,
+  type Machine,
+  type MachinesResponse,
+  type PairingRequest,
+  type User,
+} from "../lib/api";
+import { fill, h, openDialog, toast } from "../lib/dom";
 import { OS_LABEL, relativeTime } from "../lib/format";
 import type { PageContext } from "../main";
 
@@ -13,13 +21,40 @@ function formatCode(raw: string): string {
   return clean.length > 4 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : clean;
 }
 
+/** How a machine a joining machine can take the place of is named in lists. */
+function placeLabel(m: Machine): string {
+  const state = m.removed_at !== null ? "removed" : m.revoked_at !== null ? "revoked" : "";
+  const where = m.department?.name ?? "";
+  const extra = [state, where].filter(Boolean).join(", ");
+  return extra ? `${m.name} (${extra})` : m.name;
+}
+
+/** The machines a joining machine can take the place of: those the user manages. */
+function placeOptions(machines: Machine[], none: string, chosen = ""): HTMLSelectElement {
+  const select = h(
+    "select",
+    null,
+    h("option", { value: "" }, none),
+    machines.map((m) => h("option", { value: m.id }, placeLabel(m))),
+  );
+  select.value = chosen;
+  return select;
+}
+
 export async function approvePage(ctx: PageContext) {
   const admin = isAdmin(ctx.me);
   // Admins approve into any department, or none; managers into theirs.
-  const [{ departments: all }, { users }] = await Promise.all([
+  const [{ departments: all }, { users }, { machines: allMachines }] = await Promise.all([
     api<{ departments: Department[] }>("/departments"),
     api<{ users: User[] }>("/users"),
+    api<MachinesResponse>("/machines"),
   ]);
+  // Machines a joining machine may take the place of (re-imaged, or set up
+  // again): the ones this user manages, removed ones included.
+  const places = allMachines
+    .filter((m) => m.can_manage)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  const placeName = (id: string) => places.find((m) => m.id === id)?.name ?? "";
   const departments = admin ? all : all.filter((d) => d.my_role === "manager");
   const department = h(
     "select",
@@ -67,6 +102,19 @@ export async function approvePage(ctx: PageContext) {
     ),
     name,
   );
+  const replaces = placeOptions(places, "Nothing: it joins as a new machine");
+  replaces.setAttribute("aria-describedby", "replaces-hint");
+  const replacesField = h(
+    "label",
+    null,
+    "Takes the place of",
+    h(
+      "span",
+      { class: "hint", id: "replaces-hint" },
+      "For a machine the dashboard already has, such as one that was re-imaged or set up again: it keeps that machine's name, department, owner and history, and the old upload key stops working.",
+    ),
+    replaces,
+  );
   const message = h("p", { class: "field-error", role: "alert" });
   const approve = h("button", { type: "submit", class: "primary" }, "Approve");
   const deny = h("button", { type: "button", class: "danger" }, "Deny");
@@ -86,11 +134,12 @@ export async function approvePage(ctx: PageContext) {
       ),
       code,
     ),
+    places.length > 0 ? replacesField : null,
     nameField,
     departments.length > 0 || !admin
       ? h(
           "label",
-          null,
+          { class: "new-machine-only" },
           "Department",
           h(
             "span",
@@ -102,7 +151,7 @@ export async function approvePage(ctx: PageContext) {
       : null,
     h(
       "label",
-      null,
+      { class: "new-machine-only" },
       "Owner",
       h(
         "span",
@@ -115,6 +164,15 @@ export async function approvePage(ctx: PageContext) {
     h("div", { class: "row" }, approve, deny),
   );
 
+  // Taking a machine's place keeps its name, department and owner: hide those.
+  nameField.classList.add("new-machine-only");
+  const showNewMachineFields = () => {
+    for (const field of form.querySelectorAll<HTMLElement>(".new-machine-only")) {
+      field.hidden = replaces.value !== "";
+    }
+  };
+  replaces.addEventListener("change", showNewMachineFields);
+
   async function decide(action: "approve" | "deny") {
     message.textContent = "";
     if (formatCode(code.value).length !== 9) {
@@ -123,7 +181,9 @@ export async function approvePage(ctx: PageContext) {
       return;
     }
     const body: Record<string, string | null> = { user_code: code.value };
-    if (action === "approve") {
+    if (action === "approve" && replaces.value) {
+      body.replaces = replaces.value;
+    } else if (action === "approve") {
       if (name.value.trim()) body.name = name.value.trim();
       body.department_id = department.value || null;
       body.owner_id = owner.value || null;
@@ -133,11 +193,14 @@ export async function approvePage(ctx: PageContext) {
       const res = await api<{ name?: string }>(`/pairing/${action}`, { method: "POST", body });
       toast(
         action === "approve"
-          ? `Approved ${res.name}. It will start uploading in a moment.`
+          ? body.replaces
+            ? `Approved. It takes the place of ${res.name} and will start uploading in a moment.`
+            : `Approved ${res.name}. It will start uploading in a moment.`
           : "Request denied",
       );
       form.reset();
       fillOwners();
+      showNewMachineFields();
       await loadPending();
       ctx.refreshApprovals();
     } catch (e) {
@@ -153,6 +216,12 @@ export async function approvePage(ctx: PageContext) {
         message.textContent = "Choose one of the departments you manage.";
       } else if (e instanceof ApiError && e.code === "owner_not_in_department") {
         message.textContent = "The owner needs a role in the machine's department.";
+      } else if (e instanceof ApiError && e.code === "already_replaced") {
+        message.textContent =
+          "Another approved machine is already taking that machine's place. Pick another, or none.";
+        replaces.focus();
+      } else if (e instanceof ApiError && e.code === "machine_not_found") {
+        message.textContent = "That machine no longer exists. Reload the page.";
       } else {
         message.textContent = "Something went wrong. Try again.";
       }
@@ -170,7 +239,47 @@ export async function approvePage(ctx: PageContext) {
   // Machines that enrolled with a key: approved from this list.
   const enrolledCard = h("section", { class: "card stack", "aria-labelledby": "enrolled-title" });
   const selected = new Set<string>();
+  /** Which machine each request takes the place of, if any. */
+  const replacing = new Map<string, string>();
   let enrolled: PairingRequest[] = [];
+
+  /** Asks which machine a request takes the place of. */
+  async function choosePlace(r: PairingRequest) {
+    const select = placeOptions(places, "Nothing: it joins as a new machine", replacing.get(r.id));
+    const choice = await openDialog((close) =>
+      h(
+        "form",
+        {
+          class: "form",
+          onsubmit: (event: Event) => {
+            event.preventDefault();
+            close(select.value || "none");
+          },
+        },
+        h("h2", null, `What does ${r.machine_name} take the place of?`),
+        h(
+          "p",
+          { class: "secondary" },
+          "For a machine the dashboard already has, such as one that was re-imaged or set up again: it keeps that machine's name, department, owner and history, and the old upload key stops working once it's approved.",
+        ),
+        h("label", null, "Takes the place of", select),
+        h(
+          "div",
+          { class: "row" },
+          h("button", { type: "submit", class: "primary" }, "Done"),
+          h("button", { type: "button", onclick: () => close() }, "Cancel"),
+        ),
+      ),
+    );
+    if (choice === undefined) return;
+    if (choice === "none") replacing.delete(r.id);
+    else {
+      // A machine can take only one request's place.
+      for (const [id, m] of replacing) if (m === choice) replacing.delete(id);
+      replacing.set(r.id, choice);
+    }
+    drawEnrolled();
+  }
 
   // While machines are being approved or denied: no second click, no redraws.
   let busy = false;
@@ -190,20 +299,37 @@ export async function approvePage(ctx: PageContext) {
         toast(`${approve ? "Approving" : "Denying"}… ${i} of ${ids.length} done`);
       }
       const batch = ids.slice(i, i + BATCH);
+      const taking = Object.fromEntries(
+        batch.filter((id) => replacing.has(id)).map((id) => [id, replacing.get(id)]),
+      );
       try {
         const res = await api<{ decided: number }>("/pairing/decide", {
           method: "POST",
-          body: { ids: batch, approve },
+          body:
+            approve && Object.keys(taking).length > 0
+              ? { ids: batch, approve, replaces: taking }
+              : { ids: batch, approve },
         });
         decided += res.decided;
       } catch (e) {
         // not_found: none of these were still waiting (decided elsewhere, or expired).
         if (!(e instanceof ApiError && e.code === "not_found")) {
           failed = true;
+          if (e instanceof ApiError && e.code === "already_replaced") {
+            toast(
+              `${placeName(String(e.body.machine_id))} is already being taken over by another approved machine. Pick another place for it.`,
+            );
+            busy = false;
+            drawEnrolled();
+            return;
+          }
           break;
         }
       }
-      for (const id of batch) selected.delete(id);
+      for (const id of batch) {
+        selected.delete(id);
+        replacing.delete(id);
+      }
     }
     if (failed) {
       toast(
@@ -225,6 +351,9 @@ export async function approvePage(ctx: PageContext) {
 
   function drawEnrolled() {
     for (const id of [...selected]) if (!enrolled.some((r) => r.id === id)) selected.delete(id);
+    for (const id of [...replacing.keys()]) {
+      if (!enrolled.some((r) => r.id === id)) replacing.delete(id);
+    }
     const count = selected.size;
     const all = h("input", {
       type: "checkbox",
@@ -294,6 +423,7 @@ export async function approvePage(ctx: PageContext) {
                     ["Name", "Department", "Owner", "Key", "System", "Asked"].map((t) =>
                       h("th", { scope: "col" }, t),
                     ),
+                    places.length > 0 ? h("th", { scope: "col" }, "Takes the place of") : null,
                   ),
                 ),
                 h(
@@ -325,6 +455,25 @@ export async function approvePage(ctx: PageContext) {
                         { title: `Expires ${relativeTime(r.expires_at)}` },
                         relativeTime(r.created_at),
                       ),
+                      places.length > 0
+                        ? h(
+                            "td",
+                            null,
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                class: "link",
+                                disabled: busy,
+                                "aria-label": `What ${r.machine_name} takes the place of`,
+                                onclick: () => void choosePlace(r),
+                              },
+                              replacing.has(r.id)
+                                ? placeName(replacing.get(r.id) ?? "")
+                                : "A new machine",
+                            ),
+                          )
+                        : null,
                     );
                   }),
                 ),

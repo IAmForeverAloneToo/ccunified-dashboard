@@ -816,6 +816,44 @@ test("with the price lists, costs are each model's tokens at its listed price, s
   await expect(cost).toHaveText(money(add(expected[0].total, expected[1].total).cost_usd));
 });
 
+test("a machine set up again takes its own place: nothing is counted twice", async () => {
+  const [, m2] = machines;
+  const before = await dashboardTotals();
+  // ccunified's settings are gone (uninstalled, or the computer was wiped),
+  // but the coding tools' logs are still there.
+  rmSync(m2.configDir, { recursive: true, force: true });
+  const s = m2.start("setup", "--no-schedule");
+  await s.expect("Choose a number");
+  s.answer("2");
+  await s.expect("Dashboard address");
+  s.answer(HOST);
+  await s.expect("Name for this machine on the dashboard");
+  s.answer("LAPTOP-REIMAGED");
+  await s.expect("Choose a number [1]");
+  s.answer("2");
+  const [, code] = await s.expect(/Your code:\s+([A-Z0-9]{4}-[A-Z0-9]{4})/);
+
+  await page.goto(`${DASHBOARD}/approve`);
+  await page
+    .getByRole("combobox", { name: /^Takes the place of/ })
+    .selectOption({ label: m2.name });
+  await page.getByLabel("Code shown on the machine").fill(code as string);
+  await page.locator("form").getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByText(`It takes the place of ${m2.name}`)).toBeVisible();
+
+  await s.expect(`Approved! This machine is "${m2.name}" on the dashboard.`, 60_000);
+  await s.expect(firstUploadLine(m2), 180_000);
+  expect(await s.exit()).toBe(0);
+
+  // Its whole history went up again, onto the same machine: the same totals,
+  // still exactly what ccusage reports, and no second machine.
+  const after = await dashboardTotals();
+  expect(Object.keys(after.machines).sort()).toEqual(Object.keys(before.machines).sort());
+  if (hasLogs(1))
+    expectSameTotals(after.machines[m2.name], (expected[1] as (typeof expected)[0]).total);
+  expectSameAsCcusage(after, expected);
+});
+
 // ---------- Adding many machines with an enrollment key ----------
 
 /** Creates an enrollment key as the logged-in admin. */

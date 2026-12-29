@@ -9,7 +9,7 @@ import {
   manages,
   managesSomething,
 } from "../auth/access";
-import type { AppEnv } from "../env";
+import type { AppEnv, SessionUser } from "../env";
 import { fail, readJson } from "../lib/http";
 import { freeName, MachineName, nameTaken, takenNames } from "./machines";
 
@@ -65,18 +65,87 @@ export async function listPairing(c: Context<AppEnv>): Promise<Response> {
   });
 }
 
+/** A machine a joining machine may take the place of. */
+interface Replaceable {
+  id: string;
+  name: string;
+  department_id: string | null;
+  owner_id: string | null;
+  revoked_at: number | null;
+}
+
 /**
- * POST /api/pairing/decide (admins, managers) — `{ ids, approve }`: approves
- * or denies machines that enrolled with a key, into the key's department and
- * with its owner. Managers decide for the departments they manage. A name
- * another machine has gets a number ("LAPTOP-2").
+ * The machines (by id) that joining machines will take the place of: each
+ * one the user manages, and none already promised to another approved
+ * request that hasn't collected its key yet.
+ */
+async function replaceable(
+  db: D1Database,
+  u: SessionUser,
+  ids: string[],
+  exceptRequests: string[],
+): Promise<Map<string, Replaceable>> {
+  if (ids.length === 0) return new Map();
+  if (new Set(ids).size !== ids.length) fail(400, "same_machine_twice");
+  const [machines, promised] = await db.batch([
+    db
+      .prepare(
+        `SELECT id, name, department_id, owner_id, revoked_at FROM machines
+          WHERE id IN (SELECT value FROM json_each(?1))`,
+      )
+      .bind(JSON.stringify(ids)),
+    db
+      .prepare(
+        `SELECT replaces_machine_id AS id FROM pairing_requests
+          WHERE replaces_machine_id IN (SELECT value FROM json_each(?1)) AND status = 'approved'
+            AND id NOT IN (SELECT value FROM json_each(?2))`,
+      )
+      .bind(JSON.stringify(ids), JSON.stringify(exceptRequests)),
+  ]);
+  const found = new Map(((machines?.results ?? []) as Replaceable[]).map((m) => [m.id, m]));
+  for (const id of ids) {
+    const m = found.get(id);
+    if (!m) fail(404, "machine_not_found");
+    if (!manages(u, m.department_id)) fail(403, "forbidden");
+  }
+  const taken = ((promised?.results ?? []) as { id: string }[])[0];
+  if (taken) fail(409, "already_replaced", { machine_id: taken.id });
+  return found;
+}
+
+/**
+ * The name a machine taking another's place gets: that machine's own name,
+ * unless another active machine has it since (it was revoked), then with a
+ * number. `taken` is updated with the name given.
+ */
+function replacementName(m: Replaceable, taken: Set<string>): string {
+  const own = m.name.toLowerCase();
+  // An active machine's name is its own: no clash with itself.
+  if (m.revoked_at === null) taken.delete(own);
+  const name = freeName(m.name, taken);
+  taken.add(name.toLowerCase());
+  return name;
+}
+
+/**
+ * POST /api/pairing/decide (admins, managers) — `{ ids, approve, replaces? }`:
+ * approves or denies machines that enrolled with a key, into the key's
+ * department and with its owner. Managers decide for the departments they
+ * manage. A name another machine has gets a number ("LAPTOP-2").
+ * `replaces` maps a request to a machine the dashboard has (re-imaged, or
+ * set up again): the joining machine takes its place, keeping its name,
+ * department, owner and history, and its old upload key stops working.
  */
 export async function decidePairing(c: Context<AppEnv>): Promise<Response> {
   const u = c.get("user");
   if (!managesSomething(u)) fail(403, "forbidden");
   const body = await readJson(
     c,
-    z.strictObject({ ids: z.array(z.string().max(64)).min(1).max(500), approve: z.boolean() }),
+    z.strictObject({
+      ids: z.array(z.string().max(64)).min(1).max(500),
+      approve: z.boolean(),
+      replaces: z.record(z.string().max(64), z.string().max(64)).optional(),
+    }),
   );
   const db = c.env.DB;
   const now = Date.now();
@@ -94,13 +163,37 @@ export async function decidePairing(c: Context<AppEnv>): Promise<Response> {
   const names: Record<string, string> = {};
   const updates: D1PreparedStatement[] = [];
   if (body.approve) {
+    const replacing = mine.filter((r) => body.replaces?.[r.id] !== undefined);
+    const targets = await replaceable(
+      db,
+      u,
+      replacing.map((r) => body.replaces?.[r.id] as string),
+      mine.map((r) => r.id),
+    );
     // Each name is free among active machines and the other waiting ones.
     const taken = await takenNames(
       db,
-      mine.map((r) => r.machine_name),
+      [...mine.map((r) => r.machine_name), ...[...targets.values()].map((m) => m.name)],
       mine.map((r) => r.id),
     );
     for (const r of mine) {
+      const target = targets.get(body.replaces?.[r.id] ?? "");
+      if (target) {
+        // In the place of a machine the dashboard has: its name, department and owner.
+        const name = replacementName(target, taken);
+        names[r.id] = name;
+        updates.push(
+          db
+            .prepare(
+              `UPDATE pairing_requests
+                  SET status = 'approved', machine_name = ?1, decided_by = ?2, decided_at = ?3,
+                      department_id = ?4, owner_id = ?5, replaces_machine_id = ?6
+                WHERE id = ?7 AND status = 'pending'`,
+            )
+            .bind(name, u.id, now, target.department_id, target.owner_id, target.id, r.id),
+        );
+        continue;
+      }
       const name = freeName(r.machine_name, taken);
       taken.add(name.toLowerCase());
       names[r.id] = name;
@@ -149,19 +242,46 @@ async function findPending(c: Context<AppEnv>, code: string) {
  * department_id?, owner_id? }`; `name` overrides the machine's suggestion.
  * Managers approve into a department they manage; admins may leave it out.
  * The owner, if any, must have a role in that department (see checkOwner).
+ * Or `{ user_code, replaces }`: the joining machine takes the place of a
+ * machine the dashboard has (see decidePairing).
  */
 export async function approvePairing(c: Context<AppEnv>): Promise<Response> {
   const u = c.get("user");
   if (!managesSomething(u)) fail(403, "forbidden");
   const body = await readJson(
     c,
-    z.strictObject({
-      user_code: z.string().max(32),
-      name: MachineName.optional(),
-      department_id: z.string().max(64).nullable().optional(),
-      owner_id: z.string().max(64).nullable().optional(),
-    }),
+    z
+      .strictObject({
+        user_code: z.string().max(32),
+        name: MachineName.optional(),
+        department_id: z.string().max(64).nullable().optional(),
+        owner_id: z.string().max(64).nullable().optional(),
+        replaces: z.string().max(64).optional(),
+      })
+      .refine(
+        (b) =>
+          b.replaces === undefined ||
+          (b.name === undefined && b.department_id === undefined && b.owner_id === undefined),
+        { message: "a machine taking another's place keeps its name, department and owner" },
+      ),
   );
+  if (body.replaces !== undefined) {
+    const req = await findPending(c, body.user_code);
+    const target = (await replaceable(c.env.DB, u, [body.replaces], [req.id])).get(
+      body.replaces,
+    ) as Replaceable;
+    const name = replacementName(target, await takenNames(c.env.DB, [target.name], [req.id]));
+    const res = await c.env.DB.prepare(
+      `UPDATE pairing_requests
+          SET status = 'approved', machine_name = ?1, decided_by = ?2, decided_at = ?3,
+              department_id = ?4, owner_id = ?5, replaces_machine_id = ?6
+        WHERE id = ?7 AND status = 'pending'`,
+    )
+      .bind(name, u.id, Date.now(), target.department_id, target.owner_id, target.id, req.id)
+      .run();
+    if (res.meta.changes !== 1) fail(404, "not_found");
+    return c.json({ ok: true, name, replaces: target.id });
+  }
   const department = body.department_id ?? null;
   const owner = body.owner_id ?? null;
   if (department === null ? !isAdmin(u) : !manages(u, department)) {
