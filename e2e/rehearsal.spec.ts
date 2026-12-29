@@ -557,7 +557,7 @@ test("the dashboard shows exactly what ccusage reports for each machine and tool
   await page.screenshot({ path: test.info().outputPath("overview.png"), fullPage: true });
 
   await page.goto(`${DASHBOARD}/machines`);
-  await expect(page.getByRole("heading", { name: "Machines" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Machines", exact: true })).toBeVisible();
   for (const name of NAMES) {
     const row = page.getByRole("row").filter({ hasText: name });
     await expect(row).toContainText(VERSION);
